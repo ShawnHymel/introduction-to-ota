@@ -1,0 +1,10 @@
+# Tested on Python 3.12
+
+# Serial over USB
+pyserial==3.5
+
+# Espressif tool for flashing firmware to the ESP32
+esptool==5.6.0
+
+# For sending firware over Serial, BLE, or UDP to Zephyr apps
+smpmgr==0.20.2

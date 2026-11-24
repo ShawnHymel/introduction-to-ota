@@ -1,0 +1,4 @@
+{
+    "cmake.sourceDirectory": "D:/Projects/GitHub/introduction-to-ota/01-zephyr-mcuboot-ota",
+    "cmake.ignoreCMakeListsMissing": true
+}

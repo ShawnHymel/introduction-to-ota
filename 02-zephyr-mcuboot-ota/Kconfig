@@ -1,0 +1,21 @@
+# Application settings (override in prj.conf or with -DCONFIG_...=)
+
+mainmenu "Zephyr MCUboot OTA demo"
+
+config APP_WIFI_SSID
+	string "WiFi SSID"
+	default "YOUR_WIFI_SSID"
+
+config APP_WIFI_PASSWORD
+	string "WiFi password"
+	default "YOUR_WIFI_PASSWORD"
+
+config APP_NUM_BLINKS
+	int "Number of LED blinks in each main loop iteration"
+	default 1
+
+config APP_HEALTH_CHECK_TIMEOUT_MS
+	int "Time to wait for WiFi before failing the health check (ms)"
+	default 60000
+
+source "Kconfig.zephyr"

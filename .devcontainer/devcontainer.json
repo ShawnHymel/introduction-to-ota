@@ -1,0 +1,34 @@
+{
+	"name": "Development Environment for Introduction to OTA Firmware Updates",
+	"image": "env-zephyr-ota:latest",
+	"workspaceMount": "source=${localWorkspaceFolder},target=/home/student/workspace,type=bind",
+	"workspaceFolder": "/home/student/workspace",
+	"features": {},
+	"postCreateCommand": "/usr/local/bin/entrypoint.sh",
+	"customizations": {
+		"vscode": {
+			"extensions": [
+				"ms-vscode.cpptools",
+				"ms-vscode.cmake-tools",
+				"ms-vscode.hexeditor",
+				"nordic-semiconductor.nrf-devicetree",
+				"nordic-semiconductor.nrf-kconfig"
+			],
+			"settings": {
+				"terminal.integrated.defaultProfile.linux": "bash",
+				"terminal.integrated.profiles.linux": {
+					"bash": {
+						"path": "/bin/bash",
+						"icon": "terminal-bash"
+					}
+				}
+			}
+		}
+	},
+	"runArgs": [
+		"--rm",
+		"-it"
+		// Linux only: pass the board's serial port into the container, e.g.
+		// ,"--device=/dev/ttyACM0"
+	]
+}
