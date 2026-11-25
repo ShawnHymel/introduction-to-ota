@@ -1,0 +1,18 @@
+# Application settings (override in prj.conf or with -DCONFIG_...=)
+
+mainmenu "Zephyr WiFi Demo"
+
+config APP_WIFI_SSID
+	string "WiFi SSID"
+	default "YOUR_WIFI_SSID"
+
+config APP_WIFI_PASSWORD
+	string "WiFi password"
+	default "YOUR_WIFI_PASSWORD"
+
+config APP_WIFI_TIMEOUT_SEC
+    int "Time (seconds) to wait for WiFi connection and IP address assignment"
+    default 30
+
+# Append all the Zephyr Kconfig settings
+source "Kconfig.zephyr"
