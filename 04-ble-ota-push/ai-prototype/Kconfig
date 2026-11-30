@@ -1,0 +1,9 @@
+# Application settings (override in prj.conf or with -DCONFIG_...=)
+
+mainmenu "BLE OTA push demo"
+
+config APP_NUM_BLINKS
+	int "Number of LED blinks in each main loop iteration"
+	default 1
+
+source "Kconfig.zephyr"
