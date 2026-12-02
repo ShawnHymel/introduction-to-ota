@@ -1,0 +1,4 @@
+build/
+# Local test server keys and certs (never commit private keys)
+server/
+certs/local_ca.der
