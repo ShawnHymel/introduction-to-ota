@@ -35,6 +35,16 @@ static volatile bool ota_in_progress = false;
  * Functions
  */
 
+// Fatal error before health check: roll back on unconfirmed image
+// Better way to do this: feed a watchdog timer to prevent automatic reboot
+static void roll_back_on_failure(void)
+{
+	if (!boot_is_img_confirmed()) {
+		printk("Failure on unconfirmed image: rebooting to roll back\r\n");
+		sys_reboot(SYS_REBOOT_COLD);
+	}
+}
+
 // Blink LED a number of given times (blocking)
 static void blink_led(uint32_t num_blinks, uint32_t delay_ms)
 {
@@ -53,14 +63,14 @@ static void print_ip_address(void)
 	char buf[NET_IPV4_ADDR_LEN];
 	struct net_in_addr *addr;
 
-    // Get the IPv4 address
+	// Get the IPv4 address
 	addr = net_if_ipv4_get_global_addr(iface, NET_ADDR_PREFERRED);
 	if (addr == NULL) {
 		printk("No IP address (WiFi not connected)\n");
 		return;
 	}
 
-    // Print the address
+	// Print the address
 	net_addr_ntop(NET_AF_INET, addr, buf, sizeof(buf));
 	printk("IP address: %s (%s.local)\n", buf, CONFIG_NET_HOSTNAME);
 }
@@ -70,13 +80,13 @@ static void print_ip_address(void)
 static bool ota_health_check()
 {
 	// Make sure we have an IP address
-    // If we're not on the network, we can't get another update
+	// If we're not on the network, we can't get another update
 	struct net_if *iface = net_if_get_wifi_sta();
 	if (net_if_ipv4_get_global_addr(iface, NET_ADDR_PREFERRED) == NULL) {
-        return false;
-    }
+		return false;
+	}
 
-    // TODO: perform any other health checks (sensors, etc.)
+	// TODO: perform any other health checks (sensors, etc.)
 
 	return true;
 }
@@ -84,32 +94,34 @@ static bool ota_health_check()
 // Confirm image or roll back to known good if health check fails
 static void ota_confirm_image()
 {
-    int ret;
+	int ret;
 
-    // With MCUboot, the app always runs from the primary slot
-    printk("App running from primary slot (swap type %d)\r\n", mcuboot_swap_type());
+	// With MCUboot, the app always runs from the primary slot
+	printk("App running from primary slot (swap type %d)\r\n", 
+		   mcuboot_swap_type());
 
-    // If the image is already confirmed (or flashed over USB), boot nornmally
-    if (boot_is_img_confirmed()) {
-        printk("Image confirmed, continuing to application\r\n");
-        return;
-    }
+	// If the image is already confirmed (or flashed over USB), boot nornmally
+	if (boot_is_img_confirmed()) {
+		printk("Image confirmed, continuing to application\r\n");
+		return;
+	}
 
-    // Image in probation: perform health checks
-    if (ota_health_check()) {
-        // If health check passes, mark image as valid (confirmed)
-        ret = boot_write_img_confirmed();
-        if (ret == 0) {
+	// Image in probation (test boot): perform health checks
+	if (ota_health_check()) {
+		// If health check passes, mark image as valid (confirmed)
+		ret = boot_write_img_confirmed();
+		if (ret == 0) {
 			printk("Health check OK: marking app as valid\r\n");
 		} else {
-			printk("ERROR (%d): could not confirm image, will revert on next reset\n", ret);
+			printk("ERROR (%d): could not confirm image, revert on reset\r\n", 
+				   ret);
 		}
-    } else {
-        // If health check fails, roll back to known good version
+	} else {
+		// If health check fails, roll back to known good version
 		printk("Health check FAILED: rolling back to previous version\r\n");
-        blink_led(5, 50);
-        sys_reboot(SYS_REBOOT_COLD);
-    }
+		blink_led(5, 50);
+		sys_reboot(SYS_REBOOT_COLD);
+	}
 }
 
 /*******************************************************************************
@@ -118,43 +130,43 @@ static void ota_confirm_image()
 
 // Handle MCUmgr image management callback events
 static enum mgmt_cb_return ota_mgmt_handler(uint32_t event,
-                                            enum mgmt_cb_return prev_status,
-                                            int32_t *rc, uint16_t *group,
-                                            bool *abort_more, void *data,
-                                            size_t data_size)
+											enum mgmt_cb_return prev_status,
+											int32_t *rc, uint16_t *group,
+											bool *abort_more, void *data,
+											size_t data_size)
 {
 	static bool led_state;
 
-    // Handle each event
+	// Handle each event
 	switch (event) {
-        // On OTA start: print message
-        case MGMT_EVT_OP_IMG_MGMT_DFU_STARTED:
-            ota_in_progress = true;
-            printk("OTA: receiving new image...\n");
-            break;
+		// On OTA start: print message
+		case MGMT_EVT_OP_IMG_MGMT_DFU_STARTED:
+			ota_in_progress = true;
+			printk("OTA: receiving new image...\n");
+			break;
 
-        // On OTA progress (each chunk written to flash): flash LED
-        case MGMT_EVT_OP_IMG_MGMT_DFU_CHUNK_WRITE_COMPLETE:
-            led_state = !led_state;
-            gpio_pin_set_dt(&led, led_state);
-            break;
+		// On OTA progress (each chunk written to flash): flash LED
+		case MGMT_EVT_OP_IMG_MGMT_DFU_CHUNK_WRITE_COMPLETE:
+			led_state = !led_state;
+			gpio_pin_set_dt(&led, led_state);
+			break;
 
-        // On OTA end: image received and marked for test on next boot
-        case MGMT_EVT_OP_IMG_MGMT_DFU_PENDING:
-            ota_in_progress = false;
-            printk("OTA: image received, waiting for reset...\n");
-            gpio_pin_set_dt(&led, 0);
-            break;
+		// On OTA end: image received and marked for test on next boot
+		case MGMT_EVT_OP_IMG_MGMT_DFU_PENDING:
+			ota_in_progress = false;
+			printk("OTA: image received, waiting for reset...\n");
+			gpio_pin_set_dt(&led, 0);
+			break;
 
-        // On OTA error/abort: print message
-        case MGMT_EVT_OP_IMG_MGMT_DFU_STOPPED:
-            ota_in_progress = false;
-            printk("ERROR: could not receive OTA image\n");
-            gpio_pin_set_dt(&led, 0);
-            break;
+		// On OTA error/abort: print message
+		case MGMT_EVT_OP_IMG_MGMT_DFU_STOPPED:
+			ota_in_progress = false;
+			printk("ERROR: could not receive OTA image\n");
+			gpio_pin_set_dt(&led, 0);
+			break;
 
-        default:
-            break;
+		default:
+			break;
 	}
 
 	return MGMT_CB_OK;
@@ -164,9 +176,9 @@ static enum mgmt_cb_return ota_mgmt_handler(uint32_t event,
 static struct mgmt_callback ota_mgmt_cb = {
 	.callback = ota_mgmt_handler,
 	.event_id = MGMT_EVT_OP_IMG_MGMT_DFU_STARTED |
-		    MGMT_EVT_OP_IMG_MGMT_DFU_CHUNK_WRITE_COMPLETE |
-		    MGMT_EVT_OP_IMG_MGMT_DFU_PENDING |
-		    MGMT_EVT_OP_IMG_MGMT_DFU_STOPPED,
+			MGMT_EVT_OP_IMG_MGMT_DFU_CHUNK_WRITE_COMPLETE |
+			MGMT_EVT_OP_IMG_MGMT_DFU_PENDING |
+			MGMT_EVT_OP_IMG_MGMT_DFU_STOPPED,
 };
 
 /*******************************************************************************
@@ -175,48 +187,51 @@ static struct mgmt_callback ota_mgmt_cb = {
 
 int main(void)
 {
-    int ret;
+	int ret;
 
-    // Initialize LED pin
+	// Initialize LED pin
 	if (!gpio_is_ready_dt(&led)) {
 		printk("ERROR: LED not ready\n");
+		roll_back_on_failure();
 		return 0;
 	}
 	gpio_pin_configure_dt(&led, GPIO_OUTPUT_INACTIVE);
 
-    // Announce app name
-    printk("WiFi OTA Push Demo\r\n");
+	// Announce app name
+	printk("WiFi OTA Push Demo\r\n");
 
-    // Initialize WiFi
-    wifi_init();
+	// Initialize WiFi
+	wifi_init();
 
-    // Connect to the WiFi network (blocking, up to timeout)
-    ret = wifi_connect(WIFI_SSID, WIFI_PASSWORD, K_SECONDS(WIFI_TIMEOUT_SEC));
-    if (ret < 0) {
-        printk("Error (%d): WiFi connection failed\r\n", ret);
-    }
+	// Connect to the WiFi network (blocking, up to timeout)
+	ret = wifi_connect(WIFI_SSID, WIFI_PASSWORD, K_SECONDS(WIFI_TIMEOUT_SEC));
+	if (ret < 0) {
+		printk("Error (%d): WiFi connection failed\r\n", ret);
+	}
 
-    // Wait to receive an IP address (blocking, up to timeout)
-    ret = wifi_wait_for_ip_addr(K_SECONDS(WIFI_TIMEOUT_SEC));
-    if (ret < 0) {
-        printk("Error (%d): Did not get an IP address\r\n", ret);
-    }
+	// Wait to receive an IP address (blocking, up to timeout)
+	ret = wifi_wait_for_ip_addr(K_SECONDS(WIFI_TIMEOUT_SEC));
+	if (ret < 0) {
+		printk("Error (%d): Did not get an IP address\r\n", ret);
+	}
 
-    // Run the OTA image check, confirm the image if the checks pass
-    ota_confirm_image();
+	// Run the OTA image check, confirm the image if the checks pass
+	ota_confirm_image();
 
-    // Register OTA callback
-    mgmt_callback_register(&ota_mgmt_cb);
+	// Register OTA callback
+	mgmt_callback_register(&ota_mgmt_cb);
 
-    while (1) {
-        // Do something: blink the LED, print uptime and IP address
-        if (!ota_in_progress) {
-            blink_led(NUM_BLINKS, 100);
-            printk("[v%s] Uptime: %lld ms\n", FW_VERSION, k_uptime_get());
-            print_ip_address();
-        }
+	while (1) {
+		// Do something: blink the LED, print uptime and IP address
+		if (!ota_in_progress) {
+			blink_led(NUM_BLINKS, 100);
+			printk("[v%s] Uptime: %lld ms\r\n", FW_VERSION, k_uptime_get());
+			print_ip_address();
+		}
 
-        // Wait some time
+		// Wait some time
 		k_msleep(1000);
-    }
+	}
+
+	return 0;
 }

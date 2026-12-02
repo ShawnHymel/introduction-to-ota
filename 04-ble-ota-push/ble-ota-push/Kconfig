@@ -6,4 +6,9 @@ config APP_NUM_BLINKS
 	int "Number of LED blinks in each main loop iteration"
 	default 1
 
+config APP_UPDATE_WINDOW_SEC
+	int "Number of seconds to allow a BLE connection after pushing the button"
+	default 60
+
+# Append all the Zephyr Kconfig settings
 source "Kconfig.zephyr"
