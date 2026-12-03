@@ -1,0 +1,19 @@
+mainmenu "HTTPS GET test"
+
+config APP_WIFI_SSID
+	string "WiFi SSID"
+	default "my_ssid"
+
+config APP_WIFI_PASSWORD
+	string "WiFi password"
+	default "my_password"
+
+config APP_WIFI_TIMEOUT_SEC
+	int "Seconds to wait for WiFi connection and IP address"
+	default 30
+
+config APP_HTTPS_URL
+	string "Page to download"
+	default "https://raw.githubusercontent.com/ShawnHymel/introduction-to-ota/main/README.md"
+
+source "Kconfig.zephyr"

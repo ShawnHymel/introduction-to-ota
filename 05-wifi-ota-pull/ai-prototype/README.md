@@ -10,7 +10,7 @@ reboots. No MCUmgr, no smpmgr.
 
 | WiFi push demo | WiFi pull demo |
 |---|---|
-| MCUmgr (SMP) over UDP, smpmgr on the computer | HTTPS client on the board (`https_get.c`) |
+| MCUmgr (SMP) over UDP, smpmgr on the computer | HTTPS client on the board (Zephyr HTTP client + `https_get.c`) |
 | Computer decides when to update | Board checks `version.txt` every `CONFIG_APP_OTA_CHECK_INTERVAL_SEC` |
 | MCUmgr image group writes slot 1 | `flash_img_buffered_write()` writes slot 1 |
 | `smpmgr image state-write` | `boot_request_upgrade(BOOT_UPGRADE_TEST)` |
@@ -37,10 +37,12 @@ boot ─► register root CAs ─► WiFi connect ─► confirm image (if test 
    GET zephyr.signed.bin ─► write to slot 1 ─► mark for test ─► reboot
 ```
 
-- `src/https_get.c`: tiny HTTPS GET client on Zephyr TLS sockets. It follows
-  redirects (GitHub sends a 302 to its download host), needs a
-  `Content-Length`, and streams the body to a callback in 1 kB pieces, so the
-  ~730 kB image never has to fit in RAM.
+- `src/https_get.c`: small HTTPS GET helper. Zephyr's HTTP client library
+  (`http_client_req()`) builds the request, parses the response and hands the
+  body over in 1 kB pieces, so the ~730 kB image never has to fit in RAM. Our
+  code sets up the TLS socket (CA list + hostname), parses the URL, and follows
+  redirects (GitHub sends a 302 to its download host), which the library
+  doesn't do.
 - `src/main.c`: version check, download into slot 1, health check, confirm.
 - `certs/*.der`: root CAs the device trusts. They're turned into C arrays at
   build time (`generate_inc_file_for_target` in `CMakeLists.txt`) and loaded

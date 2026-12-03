@@ -1,95 +1,103 @@
 /**
- * Minimal HTTPS GET client on top of Zephyr's TLS sockets
+ * Minimal HTTPS GET client using Zephyr's HTTP client library over TLS sockets
  *
- * Zephyr's socket layer wraps mbedTLS: create the socket with
- * NET_IPPROTO_TLS_1_2, tell it which CA certificates to trust (security tags)
- * and which hostname to expect, then use connect/send/recv as usual.
- *
- * Supports: https:// URLs, redirects (301/302/303/307/308, e.g. GitHub
- * release downloads), Content-Length, and streaming the body to a callback.
- * Not supported: chunked transfer encoding, keep-alive, plain http://.
+ * Who does what:
+ *  - Zephyr TLS sockets (mbedTLS underneath): encryption and certificate
+ *    checks. We create the socket, give it the CA list (security tags) and the
+ *    expected hostname, and connect.
+ *  - Zephyr HTTP client (http_client_req()): builds and sends the GET request,
+ *    parses the response, and hands us the body in pieces.
+ *  - This file: URL parsing, the TLS connection, and following redirects
+ *    (GitHub release downloads always start with a 302).
  */
 
 #include <errno.h>
-#include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <zephyr/kernel.h>
+#include <zephyr/net/http/client.h>
+#include <zephyr/net/http/parser_url.h>
 #include <zephyr/net/socket.h>
-#include <zephyr/net/tls_credentials.h>
 
 #include "https_get.h"
 
 // Settings
 #define HTTPS_DEFAULT_PORT      "443"
 #define HTTPS_MAX_REDIRECTS     5
-#define HTTPS_RECV_TIMEOUT_SEC  10
+#define HTTPS_TIMEOUT_MS        (120 * 1000)  // Whole request, incl. download
 
-// Buffer sizes. URLs and header lines can be long: GitHub's redirect URLs to
-// release assets are close to 1 kB.
+// Buffer sizes. GitHub's redirect URLs to release assets are close to 1 kB.
 #define URL_BUF_SIZE            2048
-#define REQUEST_BUF_SIZE        (URL_BUF_SIZE + 256)
-#define LINE_BUF_SIZE           (URL_BUF_SIZE + 32)
 #define RECV_BUF_SIZE           1024
 #define HOST_BUF_SIZE           128
 #define PORT_BUF_SIZE           6
 
-// Static buffers (too big for the stack; only one request runs at a time)
-static char url_buf[URL_BUF_SIZE];
-static char request_buf[REQUEST_BUF_SIZE];
-static char line_buf[LINE_BUF_SIZE];
+// State for one request (static: too big for the stack, one request at a time)
+static struct {
+    char url[URL_BUF_SIZE];         // Current URL (replaced on redirect)
+    char location[URL_BUF_SIZE];    // Location header from a redirect
+    size_t location_len;
+    char field[16];                 // Current header name (start of it)
+    size_t field_len;
+    bool in_value;                  // Parser is inside a header value
+    bool is_location;               // ...and that header is "Location"
+    int status;                     // HTTP status code
+    int cb_error;                   // Error returned by the user callback
+    bool complete;                  // Whole response received
+    https_data_cb_t data_cb;
+    void *user_data;
+} ctx;
+
 static uint8_t recv_buf[RECV_BUF_SIZE];
 
-// Parsed response header fields we care about
-struct http_response_info {
-    int status;
-    size_t content_length;
-    bool has_location;
-    bool chunked;
+// Extra request headers (each must end in \r\n, list ends with NULL)
+static const char *extra_headers[] = {
+    "User-Agent: zephyr-ota-demo\r\n",
+    NULL,
 };
 
-// Split "https://host[:port]/path" into host, port, and path (points into url)
+/******************************************************************************
+ * URL and connection
+ */
+
+// Split "https://host[:port]/path?query" into host, port, and path. Port is
+// left empty if the URL doesn't have one.
 static int parse_url(const char *url, char *host, char *port,
                      const char **path)
 {
-    const char *start;
-    const char *host_end;
-    const char *slash;
-    const char *colon;
-    size_t len;
+    struct http_parser_url u;
+    uint16_t len;
 
-    if (strncmp(url, "https://", 8) != 0) {
-        printk("HTTPS: only https:// URLs are supported: %s\r\n", url);
+    // Zephyr's URL parser finds where each part starts and how long it is
+    http_parser_url_init(&u);
+    if (http_parser_parse_url(url, strlen(url), 0, &u) != 0 ||
+        !(u.field_set & BIT(UF_SCHEMA)) || !(u.field_set & BIT(UF_HOST)) ||
+        u.field_data[UF_SCHEMA].len != 5 ||
+        strncasecmp(url + u.field_data[UF_SCHEMA].off, "https", 5) != 0) {
+        printk("HTTPS: bad or non-https URL: %s\r\n", url);
         return -EINVAL;
     }
-    start = url + 8;
 
-    // Path starts at the first '/', or is "/" if there isn't one
-    slash = strchr(start, '/');
-    *path = slash ? slash : "/";
-    host_end = slash ? slash : start + strlen(start);
+    len = u.field_data[UF_HOST].len;
+    if (len >= HOST_BUF_SIZE) {
+        return -EINVAL;
+    }
+    memcpy(host, url + u.field_data[UF_HOST].off, len);
+    host[len] = '\0';
 
-    // Optional ":port" after the host
-    colon = memchr(start, ':', host_end - start);
-    if (colon) {
-        len = host_end - (colon + 1);
-        if (len == 0 || len >= PORT_BUF_SIZE) {
+    port[0] = '\0';
+    if (u.field_set & BIT(UF_PORT)) {
+        len = u.field_data[UF_PORT].len;
+        if (len >= PORT_BUF_SIZE) {
             return -EINVAL;
         }
-        memcpy(port, colon + 1, len);
+        memcpy(port, url + u.field_data[UF_PORT].off, len);
         port[len] = '\0';
-        host_end = colon;
-    } else {
-        strcpy(port, HTTPS_DEFAULT_PORT);
     }
 
-    len = host_end - start;
-    if (len == 0 || len >= HOST_BUF_SIZE) {
-        return -EINVAL;
-    }
-    memcpy(host, start, len);
-    host[len] = '\0';
+    // Path runs to the end of the URL (includes any ?query)
+    *path = (u.field_set & BIT(UF_PATH)) ? url + u.field_data[UF_PATH].off
+                                         : "/";
 
     return 0;
 }
@@ -103,10 +111,6 @@ static int tls_connect(const char *host, const char *port, int *sec_tags,
         .ai_socktype = NET_SOCK_STREAM,
     };
     struct zsock_addrinfo *res;
-    struct zsock_timeval timeout = {
-        .tv_sec = HTTPS_RECV_TIMEOUT_SEC,
-        .tv_usec = 0,
-    };
     int sock;
     int ret;
 
@@ -121,16 +125,18 @@ static int tls_connect(const char *host, const char *port, int *sec_tags,
     sock = zsock_socket(res->ai_family, res->ai_socktype,
                         NET_IPPROTO_TLS_1_2);
     if (sock < 0) {
-        printk("HTTPS: could not create socket (%d)\r\n", -errno);
+        ret = -errno;
+        printk("HTTPS: could not create socket (%d)\r\n", ret);
         zsock_freeaddrinfo(res);
-        return -errno;
+        return ret;
     }
 
     // Trust these CA certificates (registered with tls_credential_add())
     ret = zsock_setsockopt(sock, ZSOCK_SOL_TLS, ZSOCK_TLS_SEC_TAG_LIST,
                            sec_tags, num_sec_tags * sizeof(sec_tags[0]));
     if (ret < 0) {
-        printk("HTTPS: could not set CA list (%d)\r\n", -errno);
+        ret = -errno;
+        printk("HTTPS: could not set CA list (%d)\r\n", ret);
         goto error;
     }
 
@@ -138,15 +144,8 @@ static int tls_connect(const char *host, const char *port, int *sec_tags,
     ret = zsock_setsockopt(sock, ZSOCK_SOL_TLS, ZSOCK_TLS_HOSTNAME,
                            host, strlen(host) + 1);
     if (ret < 0) {
-        printk("HTTPS: could not set hostname (%d)\r\n", -errno);
-        goto error;
-    }
-
-    // Don't wait forever for data
-    ret = zsock_setsockopt(sock, ZSOCK_SOL_SOCKET, ZSOCK_SO_RCVTIMEO,
-                           &timeout, sizeof(timeout));
-    if (ret < 0) {
-        printk("HTTPS: could not set receive timeout (%d)\r\n", -errno);
+        ret = -errno;
+        printk("HTTPS: could not set hostname (%d)\r\n", ret);
         goto error;
     }
 
@@ -154,7 +153,8 @@ static int tls_connect(const char *host, const char *port, int *sec_tags,
     printk("HTTPS: connecting to %s:%s\r\n", host, port);
     ret = zsock_connect(sock, res->ai_addr, res->ai_addrlen);
     if (ret < 0) {
-        printk("HTTPS: connect/TLS handshake failed (%d)\r\n", -errno);
+        ret = -errno;
+        printk("HTTPS: connect/TLS handshake failed (%d)\r\n", ret);
         goto error;
     }
 
@@ -162,208 +162,147 @@ static int tls_connect(const char *host, const char *port, int *sec_tags,
     return sock;
 
 error:
-    ret = -errno;
     zsock_close(sock);
     zsock_freeaddrinfo(res);
     return ret;
 }
 
-// Send the whole buffer (send() may write less than asked)
-static int send_all(int sock, const char *buf, size_t len)
-{
-    while (len > 0) {
-        ssize_t sent = zsock_send(sock, buf, len, 0);
+/******************************************************************************
+ * HTTP client callbacks
+ */
 
-        if (sent < 0) {
-            return -errno;
+// Header name (may arrive in pieces if it spans two receive buffers)
+static int on_header_field(struct http_parser *parser, const char *at,
+                           size_t length)
+{
+    // A new header starts after the previous header's value
+    if (ctx.in_value) {
+        ctx.in_value = false;
+        ctx.field_len = 0;
+    }
+
+    // Only need enough of the name to recognize "Location"
+    length = MIN(length, sizeof(ctx.field) - ctx.field_len);
+    memcpy(&ctx.field[ctx.field_len], at, length);
+    ctx.field_len += length;
+
+    return 0;
+}
+
+// Header value: keep it only if the header is "Location" (redirect target)
+static int on_header_value(struct http_parser *parser, const char *at,
+                           size_t length)
+{
+    // First piece of this value: is it the Location header?
+    if (!ctx.in_value) {
+        ctx.in_value = true;
+        ctx.is_location = (ctx.field_len == 8) &&
+                          (strncasecmp(ctx.field, "Location", 8) == 0);
+        if (ctx.is_location) {
+            ctx.location_len = 0;
         }
-        buf += sent;
-        len -= sent;
+    }
+
+    if (ctx.is_location) {
+        if (ctx.location_len + length >= sizeof(ctx.location)) {
+            printk("HTTPS: redirect URL too long\r\n");
+            return -1;
+        }
+        memcpy(&ctx.location[ctx.location_len], at, length);
+        ctx.location_len += length;
+        ctx.location[ctx.location_len] = '\0';
     }
 
     return 0;
 }
 
-// Handle one complete header line (without the CRLF)
-static void parse_header_line(const char *line, bool is_status_line,
-                              struct http_response_info *info)
+// Header callbacks we want from the HTTP parser (others left NULL)
+static const struct http_parser_settings header_cbs = {
+    .on_header_field = on_header_field,
+    .on_header_value = on_header_value,
+};
+
+// Called each time a buffer of the response has been parsed. Passes body
+// data to the user callback, but only for a 200 OK response.
+static int on_response(struct http_response *rsp,
+                       enum http_final_call final_data, void *user_data)
 {
-    // Status line, e.g. "HTTP/1.1 302 Found"
-    if (is_status_line) {
-        const char *space = strchr(line, ' ');
-
-        info->status = space ? atoi(space + 1) : -1;
-        return;
-    }
-
-    if (strncasecmp(line, "Content-Length:", 15) == 0) {
-        info->content_length = strtoul(line + 15, NULL, 10);
-    } else if (strncasecmp(line, "Transfer-Encoding:", 18) == 0) {
-        info->chunked = (strstr(line + 18, "chunked") != NULL);
-    } else if (strncasecmp(line, "Location:", 9) == 0) {
-        const char *value = line + 9;
-
-        while (*value == ' ') {
-            value++;
-        }
-
-        // Absolute URL: use as is. Relative path: keep scheme and host.
-        if (strncmp(value, "https://", 8) == 0) {
-            if (strlen(value) >= sizeof(url_buf)) {
-                printk("ERROR: redirect URL too long\r\n");
-                return;
-            }
-            strcpy(url_buf, value);
-            info->has_location = true;
-        } else if (value[0] == '/') {
-            char *path_start = strchr(url_buf + 8, '/');
-
-            if (path_start) {
-                *path_start = '\0';
-            }
-            strncat(url_buf, value, sizeof(url_buf) - strlen(url_buf) - 1);
-            info->has_location = true;
-        }
-    }
-}
-
-// Do one GET request. Follows nothing itself: returns the HTTP status, and
-// streams the body to data_cb only for 200 OK. Returns < 0 on error.
-static int https_get_once(const char *host, const char *port,
-                          const char *path, int *sec_tags,
-                          size_t num_sec_tags, https_data_cb_t data_cb,
-                          void *user_data)
-{
-    struct http_response_info info = { .status = -1 };
-    bool headers_done = false;
-    bool is_status_line = true;
-    bool line_too_long = false;
-    size_t line_len = 0;
-    size_t body_received = 0;
-    int sock;
-    int len;
     int ret;
 
-    sock = tls_connect(host, port, sec_tags, num_sec_tags);
+    ctx.status = rsp->http_status_code;
+
+    if (ctx.status == 200 && rsp->body_frag_start && rsp->body_frag_len > 0) {
+        ret = ctx.data_cb(rsp->body_frag_start, rsp->body_frag_len,
+                          rsp->content_length, ctx.user_data);
+        if (ret < 0) {
+            ctx.cb_error = ret;
+            return ret;
+        }
+    }
+
+    if (final_data == HTTP_DATA_FINAL) {
+        ctx.complete = rsp->message_complete;
+        printk("HTTPS: status %d, %zu bytes\r\n", ctx.status, rsp->processed);
+    }
+
+    return 0;
+}
+
+/******************************************************************************
+ * Request
+ */
+
+// Do one GET request. Returns the HTTP status code or a negative error code.
+static int https_get_once(const char *host, const char *port,
+                          const char *path, int *sec_tags,
+                          size_t num_sec_tags)
+{
+    struct http_request req = {
+        .method = HTTP_GET,
+        .url = path,
+        .host = host,
+        .port = port[0] ? port : NULL,  // In Host header only if in the URL
+        .protocol = "HTTP/1.1",
+        .optional_headers = extra_headers,
+        .http_cb = &header_cbs,
+        .response = on_response,
+        .recv_buf = recv_buf,
+        .recv_buf_len = sizeof(recv_buf),
+    };
+    int sock;
+    int ret;
+
+    sock = tls_connect(host, port[0] ? port : HTTPS_DEFAULT_PORT, sec_tags,
+                       num_sec_tags);
     if (sock < 0) {
         return sock;
     }
 
-    // Send the request. "Connection: close" makes the server close the
-    // connection after the body, so recv() returns 0 at the end.
-    len = snprintf(request_buf, sizeof(request_buf),
-                   "GET %s HTTP/1.1\r\n"
-                   "Host: %s\r\n"
-                   "User-Agent: zephyr-ota-demo\r\n"
-                   "Connection: close\r\n"
-                   "\r\n",
-                   path, host);
-    if (len >= sizeof(request_buf)) {
-        ret = -ENOMEM;
-        goto done;
-    }
-    ret = send_all(sock, request_buf, len);
-    if (ret < 0) {
-        printk("HTTPS: send failed (%d)\r\n", ret);
-        goto done;
-    }
+    // Reset per-request state
+    ctx.status = 0;
+    ctx.cb_error = 0;
+    ctx.complete = false;
+    ctx.in_value = false;
+    ctx.field_len = 0;
+    ctx.location_len = 0;
 
-    // Receive: parse headers line by line, then stream the body
-    while (1) {
-        len = zsock_recv(sock, recv_buf, sizeof(recv_buf), 0);
-        if (len < 0) {
-            ret = (errno == EAGAIN) ? -ETIMEDOUT : -errno;
-            printk("HTTPS: receive failed (%d)\r\n", ret);
-            goto done;
-        }
-        if (len == 0) {
-            break;
-        }
-
-        int i = 0;
-
-        // Headers: collect one line at a time
-        while (!headers_done && i < len) {
-            char c = recv_buf[i++];
-
-            if (c == '\r') {
-                continue;
-            }
-            if (c != '\n') {
-                if (line_len < sizeof(line_buf) - 1) {
-                    line_buf[line_len++] = c;
-                } else {
-                    line_too_long = true;
-                }
-                continue;
-            }
-
-            // End of a line. An empty line ends the headers.
-            line_buf[line_len] = '\0';
-            if (line_len == 0) {
-                headers_done = true;
-                printk("HTTPS: status %d, %zu bytes\r\n", info.status,
-                       info.content_length);
-                if (info.status == 200 && info.chunked) {
-                    printk("HTTPS: chunked encoding not supported\r\n");
-                    ret = -ENOTSUP;
-                    goto done;
-                }
-            } else if (line_too_long) {
-                printk("HTTPS: header line too long, ignored\r\n");
-            } else {
-                parse_header_line(line_buf, is_status_line, &info);
-                is_status_line = false;
-            }
-            line_len = 0;
-            line_too_long = false;
-        }
-
-        // Body: only for 200 OK (redirect bodies are ignored)
-        if (headers_done && i < len && info.status == 200) {
-            ret = data_cb(&recv_buf[i], len - i, info.content_length,
-                          user_data);
-            if (ret < 0) {
-                goto done;
-            }
-            body_received += len - i;
-        }
-
-        // Stop when the whole body has arrived (or there is none to read)
-        if (headers_done && info.status != 200) {
-            break;
-        }
-        if (headers_done && info.content_length > 0 &&
-            body_received >= info.content_length) {
-            break;
-        }
-    }
-
-    if (!headers_done) {
-        printk("HTTPS: connection closed before headers ended\r\n");
-        ret = -EIO;
-        goto done;
-    }
-    if (info.status == 200 && info.content_length > 0 &&
-        body_received < info.content_length) {
-        printk("HTTPS: body cut short (%zu of %zu bytes)\r\n", body_received,
-               info.content_length);
-        ret = -EIO;
-        goto done;
-    }
-
-    // A redirect without a usable Location header is an error
-    if (info.status >= 300 && info.status < 400 && !info.has_location) {
-        printk("HTTPS: redirect without Location header\r\n");
-        ret = -EIO;
-        goto done;
-    }
-
-    ret = info.status;
-
-done:
+    // Send the request and process the response (calls on_response)
+    ret = http_client_req(sock, &req, HTTPS_TIMEOUT_MS, NULL);
     zsock_close(sock);
-    return ret;
+
+    if (ctx.cb_error < 0) {
+        return ctx.cb_error;
+    }
+    if (ret < 0) {
+        printk("HTTPS: request failed (%d)\r\n", ret);
+        return ret;
+    }
+    if (!ctx.complete) {
+        printk("HTTPS: response incomplete\r\n");
+        return -EIO;
+    }
+
+    return ctx.status;
 }
 
 // GET an https:// URL, following redirects. The body of the final 200 OK
@@ -376,34 +315,50 @@ int https_get(const char *url, int *sec_tags, size_t num_sec_tags,
     const char *path;
     int ret;
 
-    // Work on a copy: redirects overwrite url_buf with the new location
-    snprintf(url_buf, sizeof(url_buf), "%s", url);
+    if (strlen(url) >= sizeof(ctx.url)) {
+        return -ENAMETOOLONG;
+    }
+    strcpy(ctx.url, url);
+    ctx.data_cb = data_cb;
+    ctx.user_data = user_data;
 
     for (int i = 0; i <= HTTPS_MAX_REDIRECTS; i++) {
-        ret = parse_url(url_buf, host, port, &path);
+        ret = parse_url(ctx.url, host, port, &path);
         if (ret < 0) {
             return ret;
         }
 
-        ret = https_get_once(host, port, path, sec_tags, num_sec_tags,
-                             data_cb, user_data);
+        ret = https_get_once(host, port, path, sec_tags, num_sec_tags);
         if (ret < 0) {
             return ret;
         }
+        if (ret == 200) {
+            return 0;
+        }
 
-        // Redirect: url_buf now holds the new location, go again
-        if (ret == 301 || ret == 302 || ret == 303 || ret == 307 ||
-            ret == 308) {
+        // Redirect: go again with the URL from the Location header
+        if ((ret == 301 || ret == 302 || ret == 303 || ret == 307 ||
+             ret == 308) && ctx.location_len > 0) {
+            if (ctx.location[0] == '/') {
+                // Relative ("/new/path"): keep scheme, host, and port
+                char *p = strchr(ctx.url + strlen("https://"), '/');
+
+                if (p) {
+                    *p = '\0';
+                }
+                if (strlen(ctx.url) + ctx.location_len >= sizeof(ctx.url)) {
+                    return -ENAMETOOLONG;
+                }
+                strcat(ctx.url, ctx.location);
+            } else {
+                strcpy(ctx.url, ctx.location);
+            }
             printk("HTTPS: redirected\r\n");
             continue;
         }
 
-        if (ret != 200) {
-            printk("HTTPS: server returned status %d\r\n", ret);
-            return -EIO;
-        }
-
-        return 0;
+        printk("HTTPS: server returned status %d\r\n", ret);
+        return -EIO;
     }
 
     printk("HTTPS: too many redirects\r\n");
