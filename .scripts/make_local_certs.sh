@@ -27,6 +27,12 @@ PROJECT_DIR="$(cd "$2" && pwd)"
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 SERVER_DIR="${REPO_DIR}/server"
 mkdir -p "${SERVER_DIR}/www" "${PROJECT_DIR}/certs"
+
+# Let any user write to www/ (it only holds public files). The container user,
+# root (sudo), and your host user may all differ, and each needs access.
+chmod a+rwx "${SERVER_DIR}/www"
+
+# Move to server directory
 cd "${SERVER_DIR}"
 
 # 1. Certificate authority (P-256 ECDSA key, valid 10 years). Reuse it if it
