@@ -50,7 +50,7 @@ static struct k_work window_open_work;
 static struct k_work_delayable window_close_work;
 
 /*******************************************************************************
- * Function definitions
+ * Functions
  */
 
 // Fatal error before health check: roll back on unconfirmed image

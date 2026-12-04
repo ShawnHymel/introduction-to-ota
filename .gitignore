@@ -7,3 +7,5 @@ venv/
 /zephyr
 /.west
 /modules
+server/
+**/certs/local_ca.der

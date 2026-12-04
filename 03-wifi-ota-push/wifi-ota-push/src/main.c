@@ -206,13 +206,13 @@ int main(void)
 	// Connect to the WiFi network (blocking, up to timeout)
 	ret = wifi_connect(WIFI_SSID, WIFI_PASSWORD, K_SECONDS(WIFI_TIMEOUT_SEC));
 	if (ret < 0) {
-		printk("Error (%d): WiFi connection failed\r\n", ret);
+		printk("ERROR (%d): WiFi connection failed\r\n", ret);
 	}
 
 	// Wait to receive an IP address (blocking, up to timeout)
 	ret = wifi_wait_for_ip_addr(K_SECONDS(WIFI_TIMEOUT_SEC));
 	if (ret < 0) {
-		printk("Error (%d): Did not get an IP address\r\n", ret);
+		printk("ERROR (%d): Did not get an IP address\r\n", ret);
 	}
 
 	// Run the OTA image check, confirm the image if the checks pass

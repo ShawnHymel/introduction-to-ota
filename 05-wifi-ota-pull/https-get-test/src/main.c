@@ -30,7 +30,7 @@ static const unsigned char ca_digicert_g2[] = {
 #include "digicert_g2.der.inc"
 };
 
-// Security tags: one ID per CA certificate
+// Security tags: one unique ID per CA certificate
 static int sec_tags[] = {1, 2, 3, 4, 5};
 
 // Globals
@@ -56,7 +56,7 @@ int main(void)
     // Show where the app starts
     printk("HTTPS GET Demo\r\n");
 
-    // Register the root CA certificates with Zephyr's TLS credential store
+    // Register the root CA certificates with Zephyr's TLS cert store
     ret = tls_credential_add(sec_tags[0], TLS_CREDENTIAL_CA_CERTIFICATE,
                              ca_usertrust_ecc, sizeof(ca_usertrust_ecc));
     ret |= tls_credential_add(sec_tags[1], TLS_CREDENTIAL_CA_CERTIFICATE,

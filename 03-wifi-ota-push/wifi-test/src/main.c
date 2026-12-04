@@ -81,7 +81,7 @@ int main(void)
 	printk("Performing DNS lookup...\r\n");
 	ret = zsock_getaddrinfo(HTTP_HOST, "80", &hints, &res);
 	if (ret != 0) {
-		printk("Error (%d): Could not perform DNS lookup\r\n", ret);
+		printk("ERROR (%d): Could not perform DNS lookup\r\n", ret);
 		return 0;
 	}
 
@@ -91,7 +91,7 @@ int main(void)
 	// Create a new socket
 	sock = zsock_socket(res->ai_family, res->ai_socktype, res->ai_protocol);
 	if (sock < 0) {
-		printk("Error (%d): Could not create socket\r\n", errno);
+		printk("ERROR (%d): Could not create socket\r\n", errno);
 		return 0;
 	}
 
@@ -103,13 +103,13 @@ int main(void)
 						   &timeout,
 						   sizeof(timeout));
 	if (ret < 0) {
-		printk("Error (%d): Could not set receive timeout\r\n", errno);
+		printk("ERROR (%d): Could not set receive timeout\r\n", errno);
 	}
 
 	// Connect the socket
 	ret = zsock_connect(sock, res->ai_addr, res->ai_addrlen);
 	if (ret < 0) {
-		printk("Error (%d): Could not connect the socket\r\n", errno);
+		printk("ERROR (%d): Could not connect the socket\r\n", errno);
 		return 0;
 	}
 
@@ -117,7 +117,7 @@ int main(void)
 	printk("Sending HTTP request...\r\n");
 	ret = zsock_send(sock, http_request, strlen(http_request), 0);
 	if (ret < 0) {
-		printk("Error (%d): Could not send request\r\n", errno);
+		printk("ERROR (%d): Could not send request\r\n", errno);
 		return 0;
 	}
 
