@@ -9,3 +9,5 @@ venv/
 /modules
 server/
 **/certs/local_ca.der
+ca/
+**/credentials/

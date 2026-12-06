@@ -1,0 +1,91 @@
+diff --git a/port/zephyr/golioth_sys_zephyr.c b/port/zephyr/golioth_sys_zephyr.c
+index fb74a4f..e934a09 100644
+--- a/port/zephyr/golioth_sys_zephyr.c
++++ b/port/zephyr/golioth_sys_zephyr.c
+@@ -7,7 +7,7 @@
+ #include <zephyr/net/socket.h>
+ #include <zephyr/zvfs/eventfd.h>
+ 
+-#include <mbedtls/sha256.h>
++#include <psa/crypto.h>
+ 
+ #include <golioth/golioth_sys.h>
+ #include <golioth/golioth_status.h>
+@@ -313,20 +313,28 @@ void golioth_sys_thread_destroy(golioth_sys_thread_t gthread)
+ 
+ golioth_sys_sha256_t golioth_sys_sha256_create(void)
+ {
+-    mbedtls_sha256_context *hash = golioth_sys_malloc(sizeof(mbedtls_sha256_context));
++    psa_hash_operation_t *hash = golioth_sys_malloc(sizeof(psa_hash_operation_t));
+     if (!hash)
+     {
+         return NULL;
+     }
+ 
+-    mbedtls_sha256_init(hash);
+-    mbedtls_sha256_starts(hash, 0);
++    *hash = psa_hash_operation_init();
++    if (psa_hash_setup(hash, PSA_ALG_SHA_256) != PSA_SUCCESS)
++    {
++        golioth_sys_free(hash);
++        return NULL;
++    }
+ 
+     return (golioth_sys_sha256_t) hash;
+ }
+ 
+ void golioth_sys_sha256_destroy(golioth_sys_sha256_t sha_ctx)
+ {
++    if (sha_ctx)
++    {
++        psa_hash_abort(sha_ctx);
++    }
+     golioth_sys_free(sha_ctx);
+ }
+ 
+@@ -339,9 +347,7 @@ enum golioth_status golioth_sys_sha256_update(golioth_sys_sha256_t sha_ctx,
+         return GOLIOTH_ERR_NULL;
+     }
+ 
+-    mbedtls_sha256_context *hash = sha_ctx;
+-    int err = mbedtls_sha256_update(hash, input, len);
+-    if (err)
++    if (psa_hash_update(sha_ctx, input, len) != PSA_SUCCESS)
+     {
+         return GOLIOTH_ERR_FAIL;
+     }
+@@ -356,9 +362,9 @@ enum golioth_status golioth_sys_sha256_finish(golioth_sys_sha256_t sha_ctx, uint
+         return GOLIOTH_ERR_NULL;
+     }
+ 
+-    mbedtls_sha256_context *hash = sha_ctx;
+-    int err = mbedtls_sha256_finish(hash, output);
+-    if (err)
++    size_t out_len;
++    if (psa_hash_finish(sha_ctx, output, PSA_HASH_LENGTH(PSA_ALG_SHA_256), &out_len)
++        != PSA_SUCCESS)
+     {
+         return GOLIOTH_ERR_FAIL;
+     }
+diff --git a/src/coap_client_zephyr.c b/src/coap_client_zephyr.c
+index 0ad3b6e..686e67c 100644
+--- a/src/coap_client_zephyr.c
++++ b/src/coap_client_zephyr.c
+@@ -1442,7 +1442,7 @@ static int credentials_set_pki(const struct golioth_pki_credential *pki)
+     }
+ 
+     err = tls_credential_add(sec_tag_list[0],
+-                             TLS_CREDENTIAL_SERVER_CERTIFICATE,
++                             TLS_CREDENTIAL_PUBLIC_CERTIFICATE,
+                              pki->public_cert,
+                              pki->public_cert_len);
+     if (err)
+@@ -1534,7 +1534,7 @@ static int credentials_delete_pki(void)
+         return err;
+     }
+ 
+-    err = tls_credential_delete(sec_tag_list[0], TLS_CREDENTIAL_SERVER_CERTIFICATE);
++    err = tls_credential_delete(sec_tag_list[0], TLS_CREDENTIAL_PUBLIC_CERTIFICATE);
+     if ((err) && (err != -ENOENT))
+     {
+         GLTH_LOGE(TAG, "Failed to delete certificate: %d", err);

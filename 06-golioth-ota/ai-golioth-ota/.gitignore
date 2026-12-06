@@ -1,0 +1,4 @@
+build/
+build-*/
+# Device certificates and private keys (never commit private keys)
+credentials/

@@ -14,6 +14,7 @@ ARG ZEPHYR_SDK_VERSION=1.0.1
 ARG TOOLCHAIN_LIST="-t xtensa-espressif_esp32s3_zephyr-elf"
 ARG WEST_PROJECT_FILTER="-.*,+hal_espressif,+hal_xtensa,+mcuboot,+mbedtls,+tf-psa-crypto,+zcbor,+hostap"
 ARG SMPMGR_VERSION=0.20.2
+ARG GOLIOTH_SDK_VERSION=0.23.0
 ARG USER=student
 ARG WGET_ARGS="-q --show-progress --progress=bar:force:noscroll"
 
@@ -30,6 +31,7 @@ ARG ZEPHYR_SDK_VERSION
 ARG TOOLCHAIN_LIST
 ARG WEST_PROJECT_FILTER
 ARG SMPMGR_VERSION
+ARG GOLIOTH_SDK_VERSION
 ARG USER
 ARG WGET_ARGS
 
@@ -53,7 +55,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
     ZEPHYR_VERSION=${ZEPHYR_VERSION} \
     ZEPHYR_SDK_VERSION=${ZEPHYR_SDK_VERSION} \
     ZEPHYR_BASE=/opt/zephyr/zephyr \
-    ZEPHYR_SDK_INSTALL_DIR=/opt/zephyr-sdk-${ZEPHYR_SDK_VERSION}
+    ZEPHYR_SDK_INSTALL_DIR=/opt/zephyr-sdk-${ZEPHYR_SDK_VERSION} \
+    GOLIOTH_SDK_DIR=/opt/zephyr/modules/lib/golioth-firmware-sdk
 ENV PATH="${VIRTUAL_ENV}/bin:${PATH}"
 
 # Install system dependencies
@@ -136,6 +139,20 @@ RUN cd /opt/zephyr && \
 
 # Install SMP client for pushing OTA updates (MCUmgr protocol)
 RUN python3 -m pip install --no-cache-dir smpmgr==${SMPMGR_VERSION}
+
+#-------------------------------------------------------------------------------
+# Golioth Firmware SDK
+
+# Golioth's SDK is a Zephyr module, used by the Golioth OTA demo (projects find
+# it through GOLIOTH_SDK_DIR). Golioth tests it on Zephyr 4.3, so apply a small
+# patch to build it on Zephyr 4.5 (mbedTLS 4 SHA-256 API, renamed TLS
+# credential type). Change GOLIOTH_SDK_VERSION only together with the patch.
+COPY --chown=${USER}:${USER} .patches/ /tmp/patches/
+RUN git clone --depth 1 -b v${GOLIOTH_SDK_VERSION} \
+        https://github.com/golioth/golioth-firmware-sdk ${GOLIOTH_SDK_DIR} && \
+    git -C ${GOLIOTH_SDK_DIR} apply \
+        /tmp/patches/golioth-sdk-v${GOLIOTH_SDK_VERSION}-zephyr-4.5.patch && \
+    rm -rf /tmp/patches
 
 #-------------------------------------------------------------------------------
 # Zephyr SDK
