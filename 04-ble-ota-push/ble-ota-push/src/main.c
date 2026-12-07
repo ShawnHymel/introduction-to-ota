@@ -355,6 +355,7 @@ int main(void)
 	// Confirm application image or roll back to previous version
 	ota_confirm_image();
 
+	// Do forever
 	while (1) {
 		// Do something if we're not updating firmware
 		if (!ota_in_progress && !update_window_open) {

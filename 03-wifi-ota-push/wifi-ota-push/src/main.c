@@ -17,13 +17,15 @@
 #include "wifi.h"
 
 // Settings (from Kconfig file)
-#define WIFI_SSID           CONFIG_APP_WIFI_SSID
-#define WIFI_PASSWORD       CONFIG_APP_WIFI_PASSWORD
-#define WIFI_TIMEOUT_SEC    CONFIG_APP_WIFI_TIMEOUT_SEC
-#define NUM_BLINKS          CONFIG_APP_NUM_BLINKS
+#define WIFI_SSID           	CONFIG_APP_WIFI_SSID
+#define WIFI_PASSWORD       	CONFIG_APP_WIFI_PASSWORD
+#define WIFI_TIMEOUT_SEC    	CONFIG_APP_WIFI_TIMEOUT_SEC
+#define NET_NUM_RETRIES			CONFIG_APP_NET_NUM_RETRIES
+#define NET_RETRY_DELAY_SEC		CONFIG_APP_NET_RETRY_DELAY_SEC
+#define NUM_BLINKS          	CONFIG_APP_NUM_BLINKS
 
 // Firmware version comes from the VERSION file (also used to sign the image)
-#define FW_VERSION          APP_VERSION_STRING
+#define FW_VERSION          	APP_VERSION_STRING
 
 // LED (led0 alias in the board's devicetree)
 static const struct gpio_dt_spec led = GPIO_DT_SPEC_GET(DT_ALIAS(led0), gpios);
@@ -54,6 +56,40 @@ static void blink_led(uint32_t num_blinks, uint32_t delay_ms)
 		gpio_pin_set_dt(&led, 0);
 		k_msleep(delay_ms);
 	}
+}
+
+// Connect to WiFi and get an IP address, retrying a few times
+static int network_connect(void)
+{
+    int ret = 0;
+
+	// Try connecting to the network a few times
+    for (int i = 0; i < NET_NUM_RETRIES; i++) {
+        printk("Connecting to WiFi (attempt %d of %d)...\r\n", 
+			   i + 1, 
+			   NET_NUM_RETRIES);
+
+        // Connect to the WiFi network and wait for an IP address (blocking)
+        ret = wifi_connect(WIFI_SSID, WIFI_PASSWORD,
+                           K_SECONDS(WIFI_TIMEOUT_SEC));
+        if (ret == 0) {
+			// Connected, if we get an IP address, return
+            ret = wifi_wait_for_ip_addr(K_SECONDS(WIFI_TIMEOUT_SEC));
+            if (ret == 0) {
+				printk("WiFi connected\r\n");
+                return 0;
+            }
+            printk("ERROR (%d): Did not get an IP address\r\n", ret);
+            wifi_disconnect();
+        } else {
+            printk("ERROR (%d): WiFi connection failed\r\n", ret);
+        }
+
+        // Wait after each failed attempt
+        k_sleep(K_SECONDS(NET_RETRY_DELAY_SEC));
+    }
+
+    return ret;
 }
 
 // Print the IPv4 address of the WiFi interface
@@ -203,16 +239,11 @@ int main(void)
 	// Initialize WiFi
 	wifi_init();
 
-	// Connect to the WiFi network (blocking, up to timeout)
-	ret = wifi_connect(WIFI_SSID, WIFI_PASSWORD, K_SECONDS(WIFI_TIMEOUT_SEC));
+	// Connect to WiFi and get an IP address (with retries)
+	ret = network_connect();
 	if (ret < 0) {
-		printk("ERROR (%d): WiFi connection failed\r\n", ret);
-	}
-
-	// Wait to receive an IP address (blocking, up to timeout)
-	ret = wifi_wait_for_ip_addr(K_SECONDS(WIFI_TIMEOUT_SEC));
-	if (ret < 0) {
-		printk("ERROR (%d): Did not get an IP address\r\n", ret);
+		roll_back_on_failure();
+		return 0;
 	}
 
 	// Run the OTA image check, confirm the image if the checks pass
@@ -221,6 +252,7 @@ int main(void)
 	// Register OTA callback
 	mgmt_callback_register(&ota_mgmt_cb);
 
+	// Do forever
 	while (1) {
 		// Do something: blink the LED, print uptime and IP address
 		if (!ota_in_progress) {

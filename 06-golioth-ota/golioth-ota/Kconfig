@@ -10,19 +10,9 @@ config APP_WIFI_PASSWORD
 	string "WiFi password"
 	default "my_password"
 
-config APP_GOLIOTH_PSK_ID
-	string "Golioth PSK ID (device credentials, e.g. my-device-id@my-project)"
-	default "my-psk-id@my-project"
-	depends on GOLIOTH_AUTH_METHOD_PSK
-
-config APP_GOLIOTH_PSK
-	string "Golioth PSK (device credentials)"
-	default "my-psk"
-	depends on GOLIOTH_AUTH_METHOD_PSK
-
-config APP_NUM_BLINKS
-	int "Number of LED blinks in each main loop iteration"
-	default 1
+config APP_WIFI_TIMEOUT_SEC
+    int "Time (seconds) to wait for WiFi connection and IP address assignment"
+    default 30
 
 config APP_NET_NUM_RETRIES
 	int "Number of network connect attempts before giving up"
@@ -31,6 +21,14 @@ config APP_NET_NUM_RETRIES
 config APP_NET_RETRY_DELAY_SEC
 	int "Seconds to wait between network connection attempts"
 	default 30
+
+config APP_NUM_BLINKS
+	int "Number of LED blinks in each main loop iteration"
+	default 1
+
+config APP_OTA_THREAD_STACK_SIZE
+	int "Stack size of the OTA thread"
+	default 6144
 
 # Used by fw_update.c (from the Golioth SDK's fw_update sample)
 
@@ -41,10 +39,6 @@ config GOLIOTH_FW_UPDATE_PACKAGE_NAME
 config GOLIOTH_FW_UPDATE_OBSERVATION_RETRY_MAX_DELAY_S
 	int "Max seconds between retries of the OTA manifest observation"
 	default 300
-
-config GOLIOTH_FW_UPDATE_THREAD_STACK_SIZE
-	int "Golioth OTA thread stack size"
-	default 4096
 
 config GOLIOTH_FW_UPDATE_ROLLBACK_TIMER_S
 	int "Seconds a new image has to reach Golioth before it rolls back"

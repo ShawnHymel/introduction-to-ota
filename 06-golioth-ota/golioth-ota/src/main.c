@@ -3,9 +3,11 @@
 
 // Zephyr libraries
 #include <zephyr/app_version.h>
+#include <zephyr/dfu/mcuboot.h>
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/kernel.h>
 #include <zephyr/storage/flash_map.h>
+#include <zephyr/sys/reboot.h>
 
 // Golioth Firmware SDK
 #include <golioth/client.h>
@@ -17,23 +19,23 @@
 // Settings (from Kconfig file)
 #define WIFI_SSID               CONFIG_APP_WIFI_SSID
 #define WIFI_PASSWORD           CONFIG_APP_WIFI_PASSWORD
-#define NUM_BLINKS              CONFIG_APP_NUM_BLINKS
+#define WIFI_TIMEOUT_SEC		CONFIG_APP_WIFI_TIMEOUT_SEC
 #define NET_NUM_RETRIES			CONFIG_APP_NET_NUM_RETRIES
 #define NET_RETRY_DELAY_SEC		CONFIG_APP_NET_RETRY_DELAY_SEC
-#define WIFI_TIMEOUT_SEC        30
+#define NUM_BLINKS              CONFIG_APP_NUM_BLINKS
 
-// Firmware version comes from the VERSION file (also used to sign the image).
-// Golioth compares this string with the version of the release it offers.
-#define FW_VERSION              APP_VERSION_STRING
+// Firmware version comes from the VERSION file (also used to sign the image)
+// NOTE: Golioth compares this with the version listed in the release
+#define FW_VERSION          	APP_VERSION_STRING
 
 // Where the device certificate and key live in the storage partition
 #define CRED_CERT_OFFSET        0x0000
 #define CRED_KEY_OFFSET         0x1000
 #define CRED_MAX_SIZE           2048
 
-// Blink thread
-#define BLINK_STACK_SIZE        1024
-#define BLINK_PRIORITY          7
+// OTA thread
+#define OTA_STACK_SIZE          CONFIG_APP_OTA_THREAD_STACK_SIZE
+#define OTA_PRIORITY            7
 
 /******************************************************************************
  * Globals
@@ -42,11 +44,7 @@
 // LED (led0 alias in the board's devicetree)
 static const struct gpio_dt_spec led = GPIO_DT_SPEC_GET(DT_ALIAS(led0), gpios);
 
-#ifdef CONFIG_GOLIOTH_AUTH_METHOD_CERT
-
-// Root CAs that Golioth's server certificate chains up to (shipped with the
-// SDK, turned into C arrays by its CMake). The device refuses to talk to a
-// server that can't prove it's Golioth.
+// Root CA certs that prove the authenticity of the Golioth servers
 static const uint8_t golioth_ca[] = {
 #include "golioth-systemclient-ca_crt.inc"
 };
@@ -54,18 +52,58 @@ static const uint8_t golioth_secondary_ca[] = {
 #include "golioth-systemclient-secondary_ca_crt.inc"
 };
 
-// This device's certificate and private key (DER), read from flash at boot
+// This device's certificate and private key (read from flash at boot)
 static uint8_t device_cert[CRED_MAX_SIZE];
 static uint8_t device_key[CRED_MAX_SIZE];
 
-#endif
+// Golioth OTA thread data and stack
+static struct k_thread ota_thread_data;
+K_THREAD_STACK_DEFINE(ota_stack, OTA_STACK_SIZE);
 
-// Golioth client settings (filled in by main)
+// Golioth client settings
 static struct golioth_client_config client_config;
+
+/*******************************************************************************
+ * Function declarations
+ */
+
+static void roll_back_on_failure(void);
+static void blink_led(uint32_t num_blinks, uint32_t delay_ms);
+static int network_connect(void);
+static int read_der_from_storage(off_t offset, uint8_t *buf, size_t buf_size);
+static int load_credentials(void);
+static void ota_thread(void *p1, void *p2, void *p3);
+static void on_client_event(struct golioth_client *client,
+                            enum golioth_client_event event,
+                            void *arg);
+static void on_ota_state_change(enum golioth_ota_state state,
+                                enum golioth_ota_reason reason,
+                                void *arg);
 
 /******************************************************************************
  * Functions
  */
+
+// Fatal error before health check: roll back on unconfirmed image
+// Better way to do this: feed a watchdog timer to prevent automatic reboot
+static void roll_back_on_failure(void)
+{
+    if (!boot_is_img_confirmed()) {
+        printk("Failure on unconfirmed image: rebooting to roll back\r\n");
+        sys_reboot(SYS_REBOOT_COLD);
+    }
+}
+
+// Blink LED a number of given times (blocking)
+static void blink_led(uint32_t num_blinks, uint32_t delay_ms)
+{
+	for (uint32_t i = 0; i < num_blinks; i++) {
+		gpio_pin_set_dt(&led, 1);
+		k_msleep(delay_ms);
+		gpio_pin_set_dt(&led, 0);
+		k_msleep(delay_ms);
+	}
+}
 
 // Connect to WiFi and get an IP address, retrying a few times
 static int network_connect(void)
@@ -101,31 +139,32 @@ static int network_connect(void)
     return ret;
 }
 
-#ifdef CONFIG_GOLIOTH_AUTH_METHOD_CERT
-
-// Read one DER object (certificate or key) from the storage partition. A DER
-// object starts with a SEQUENCE tag (0x30) and its length, so we know how many
-// bytes to read without storing the size separately. Returns its size.
+// Manually read certificate or key from storage partition
 static int read_der_from_storage(off_t offset, uint8_t *buf, size_t buf_size)
 {
     const struct flash_area *fa;
     size_t hdr_len, body_len;
     int ret;
 
+    // Open flash
     ret = flash_area_open(PARTITION_ID(storage_partition), &fa);
     if (ret < 0) {
         return ret;
     }
 
-    // Header: tag + length (short form, or 0x81/0x82 + 1 or 2 length bytes)
+    // Read header: tag + length (short form or 0x81/0x82 + 1 or 2 length bytes)
     ret = flash_area_read(fa, offset, buf, 4);
     if (ret < 0) {
         goto out;
     }
+
+    // Not a DER object
     if (buf[0] != 0x30) {
-        ret = -ENOENT;      // Erased flash (0xFF) or not a DER object
+        ret = -ENOENT;
         goto out;
     }
+
+    // Read body length (depending on header tag bytes)
     if (buf[1] < 0x80) {
         hdr_len = 2;
         body_len = buf[1];
@@ -139,39 +178,47 @@ static int read_der_from_storage(off_t offset, uint8_t *buf, size_t buf_size)
         ret = -EINVAL;
         goto out;
     }
+
+    // Make sure we have enough room to read the cert/key
     if (hdr_len + body_len > buf_size) {
         ret = -ENOMEM;
         goto out;
     }
 
-    // Whole object
+    // Copy the header and body to the buffer
     ret = flash_area_read(fa, offset, buf, hdr_len + body_len);
     if (ret == 0) {
         ret = hdr_len + body_len;
     }
 
+    // Close the flash
 out:
     flash_area_close(fa);
+
     return ret;
 }
 
-// Certificate auth: Golioth CA certs from the SDK, device cert + key from flash
+// Load the cert and key into the Golioth credentials struct
 static int load_credentials(void)
 {
-    int cert_len, key_len;
+    int cert_len;
+    int key_len;
 
+    // Read the cert and key from flash storage partition
     cert_len = read_der_from_storage(CRED_CERT_OFFSET, device_cert,
                                      sizeof(device_cert));
     key_len = read_der_from_storage(CRED_KEY_OFFSET, device_key,
                                     sizeof(device_key));
     if (cert_len < 0 || key_len < 0) {
         printk("ERROR: no device certificate/key in flash (%d, %d). "
-               "Write them with esptool (see README).\r\n", cert_len, key_len);
+               "Write them with esptool.\r\n", cert_len, key_len);
         return -ENOENT;
     }
     printk("Loaded device certificate (%d bytes) and key (%d bytes)\r\n",
-           cert_len, key_len);
+           cert_len, 
+           key_len);
 
+    // Copy cert and key fields to Golioth credentials struct
     client_config.credentials.auth_type = GOLIOTH_TLS_AUTH_TYPE_PKI;
     client_config.credentials.pki = (struct golioth_pki_credential) {
         .ca_cert = golioth_ca,
@@ -187,28 +234,20 @@ static int load_credentials(void)
     return 0;
 }
 
-#else
-
-// PSK auth: PSK-ID and PSK from the Golioth console, built into the image.
-// Only for quick tests: every device needs its own PSK, so this image only
-// works on one device.
-static int load_credentials(void)
+// OTA thread: runs Golioth's firmware update state machine (never returns)
+static void ota_thread(void *p1, void *p2, void *p3)
 {
-    static const char psk_id[] = CONFIG_APP_GOLIOTH_PSK_ID;
-    static const char psk[] = CONFIG_APP_GOLIOTH_PSK;
+    struct golioth_client *client = p1;
 
-    client_config.credentials.auth_type = GOLIOTH_TLS_AUTH_TYPE_PSK;
-    client_config.credentials.psk = (struct golioth_psk_credential) {
-        .psk_id = psk_id,
-        .psk_id_len = sizeof(psk_id) - 1,
-        .psk = psk,
-        .psk_len = sizeof(psk) - 1,
-    };
-
-    return 0;
+    // Golioth OTA state machine: confirm image on test boot (health check),
+    // watches OTA manifest, download image (if ready)
+    golioth_fw_update_register_state_change_callback(on_ota_state_change, NULL);
+    golioth_fw_update_run(client, FW_VERSION);
 }
 
-#endif
+/*******************************************************************************
+ * Callbacks
+ */
 
 // Called by the Golioth client thread on connect/disconnect
 static void on_client_event(struct golioth_client *client,
@@ -222,36 +261,22 @@ static void on_client_event(struct golioth_client *client,
     }
 }
 
-// Called by fw_update.c whenever the OTA state changes (idle, downloading,
-// downloaded, updating). The same state is reported to the Golioth console.
+// Called by fw_update.c, just report the state for now
 static void on_ota_state_change(enum golioth_ota_state state,
                                 enum golioth_ota_reason reason,
                                 void *arg)
 {
-    static const char *names[] = {"idle", "downloading", "downloaded", "updating"};
+    static const char *names[] = {
+        "idle", 
+        "downloading", 
+        "downloaded", 
+        "updating"
+    };
 
     if (state < ARRAY_SIZE(names)) {
         printk("OTA: state %s (reason %d)\r\n", names[state], reason);
     }
 }
-
-// Blink the LED NUM_BLINKS times, then pause: shows which version is running
-static void blink_thread(void *p1, void *p2, void *p3)
-{
-    while (1) {
-        for (int i = 0; i < NUM_BLINKS; i++) {
-            gpio_pin_set_dt(&led, 1);
-            k_msleep(100);
-            gpio_pin_set_dt(&led, 0);
-            k_msleep(100);
-        }
-        printk("v%s, uptime: %lld ms\r\n", FW_VERSION, k_uptime_get());
-        k_msleep(5000);
-    }
-}
-
-K_THREAD_DEFINE(blink_tid, BLINK_STACK_SIZE, blink_thread, NULL, NULL, NULL,
-                BLINK_PRIORITY, 0, 1000);
 
 /******************************************************************************
  * Main
@@ -262,50 +287,64 @@ int main(void)
     int ret;
     struct golioth_client *client;
 
-    printk("Golioth OTA demo, firmware v%s\r\n", FW_VERSION);
-
     // Initialize LED pin
     if (!gpio_is_ready_dt(&led)) {
         printk("ERROR: LED not ready\r\n");
+        roll_back_on_failure();
         return 0;
     }
     gpio_pin_configure_dt(&led, GPIO_OUTPUT_INACTIVE);
 
-	// Connect to WiFi
+    // Announce app name
+    printk("Golioth OTA demo\r\n");
+
+    // Initialize WiFi
 	wifi_init();
 
-	// Connect to WiFi and get an IP address (with retries)
-	ret = network_connect();
-	if (ret < 0) {
-		// Keep going: if this is a fresh update that can't get online,
-        // fw_update.c rolls it back after GOLIOTH_FW_UPDATE_ROLLBACK_TIMER_S
-        printk("ERROR (%d): WiFi connection failed\r\n", ret);
-	}
-
-    // Device identity: certificate + key (or PSK)
-    ret = load_credentials();
+    // Connect to WiFi (if failure, keep running app)
+    ret = network_connect();
     if (ret < 0) {
+        roll_back_on_failure();
         return 0;
     }
 
-    // Start the Golioth client: it runs in its own thread, opens a DTLS
-    // session to coap.golioth.io and reconnects on its own if dropped
+    // Load Golioth credentials
+    ret = load_credentials();
+    if (ret < 0) {
+        roll_back_on_failure();
+        return 0;
+    }
+
+    // Initialize Golioth client (maintains DTLS connection with servers)
     client = golioth_client_create(&client_config);
     if (client == NULL) {
         printk("ERROR: could not create Golioth client\r\n");
+        roll_back_on_failure();
         return 0;
     }
     golioth_client_register_event_callback(client, on_client_event, NULL);
 
-    // Hand over to Golioth's OTA state machine (does not return). It:
-    //  1. Confirms this image if it's a test boot and we reached Golioth
-    //     (our health check), or rolls back if we can't within the timeout
-    //  2. Observes the OTA manifest: the cloud pushes a notification when
-    //     a new release is rolled out to this device (no polling)
-    //  3. Downloads the new image block by block into slot 1, checks its
-    //     SHA-256, marks it for a test boot and reboots into MCUboot
-    golioth_fw_update_register_state_change_callback(on_ota_state_change, NULL);
-    golioth_fw_update_run(client, FW_VERSION);
+    // Run the Golioth OTA client in its own thread
+    k_thread_create(&ota_thread_data, 
+                    ota_stack, 
+                    K_THREAD_STACK_SIZEOF(ota_stack),
+                    ota_thread, 
+                    client, 
+                    NULL, 
+                    NULL,
+                    OTA_PRIORITY,
+                    0, 
+                    K_NO_WAIT);
+
+    // Do forever
+    while (1) {
+        // Do something: blink the LED and print uptime
+		blink_led(NUM_BLINKS, 100);
+		printk("[v%s] Uptime: %lld ms\r\n", FW_VERSION, k_uptime_get());
+
+		// Wait some time
+		k_msleep(1000);
+    }
 
     return 0;
 }
